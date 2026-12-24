@@ -352,6 +352,7 @@ typedef struct JSClass {
 #define JS_DEBUG_POINT_BREAKPOINT 1 /* the debugger stops here */
 #define JS_DEBUG_POINT_DEBUGGER   2 /* the statement 'debugger' */
 #define JS_DEBUG_POINT_ENTRY      4 /* the first instruction of the function */
+#define JS_DEBUG_POINT_STATEMENT  8 /* a statement starts here */
 
 /* position of a statement as the compiler recorded it */
 typedef struct JSStmtLoc {
@@ -359,7 +360,14 @@ typedef struct JSStmtLoc {
     int32_t line;
     int32_t col;
     uint8_t flags; /* JS_DEBUG_POINT_DEBUGGER or 0 */
+    int32_t first_var; /* innermost variable in scope, as JSVarScope.first */
 } JSStmtLoc;
+
+/* the scope of one OP_source_loc of the intermediate code */
+typedef struct JSScopeMark {
+    uint32_t pos;
+    int32_t first_var;
+} JSScopeMark;
 
 /* one instruction that can hold a trap */
 typedef struct JSDebugPoint {
@@ -390,6 +398,9 @@ typedef struct JSDebugState {
     bool pause_requested;
     bool coverage;         /* every function has a table, counters run */
     bool coverage_detailed;
+    struct JSFunctionBytecode **kept; /* functions that the coverage keeps alive */
+    int kept_count;
+    int kept_size;
     bool step_armed;       /* every position holds a trap */
     uint8_t pause_on_exception;
     uint8_t mode;          /* JS_DEBUG_MODE_* */
@@ -2840,6 +2851,8 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
         rt->rt_info = s;
 }
 
+static void js_coverage_release(JSRuntime *rt);
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
     struct list_head *el, *el1;
@@ -2849,6 +2862,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
     JS_FreeValueRT(rt, rt->continuation_data);
+    js_coverage_release(rt);
 
     list_for_each_safe(el, el1, &rt->job_list) {
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
@@ -9223,8 +9237,12 @@ static JSValue JS_ThrowReferenceErrorNotDefined(JSContext *ctx, JSAtom name)
 static JSValue JS_ThrowReferenceErrorUninitialized(JSContext *ctx, JSAtom name)
 {
     char buf[ATOM_GET_STR_BUF_SIZE];
-    return JS_ThrowReferenceError(ctx, "%s is not initialized",
-                                  name == JS_ATOM_NULL ? "lexical variable" :
+    if (name == JS_ATOM_NULL)
+        return JS_ThrowReferenceError(ctx, "lexical variable is not initialized");
+    /* an expression that the debugger evaluates does not see the variable yet */
+    if (ctx->rt->dbg.in_hook)
+        return JS_ThrowReferenceErrorNotDefined(ctx, name);
+    return JS_ThrowReferenceError(ctx, "Cannot access '%s' before initialization",
                                   JS_AtomGetStr(ctx, buf, sizeof(buf), name));
 }
 
@@ -23329,6 +23347,11 @@ typedef struct JSFunctionDef {
     int source_loc_count;
     JSStmtLoc *stmt_slots; /* positions of statements for the debugger */
     int stmt_count;
+    JSScopeMark *scope_marks; /* scopes of the positions, sorted by pos */
+    int scope_mark_count;
+    int scope_mark_size;
+    int scope_scan_pos; /* the part of the code whose scopes are known */
+    int scope_scan;     /* the scope at scope_scan_pos */
     int line_number_last;
     int line_number_last_pc;
     int col_number_last;
@@ -24529,6 +24552,31 @@ static __exception int next_token(JSParseState *s)
 }
 
 #endif // QJS_DISABLE_PARSER
+
+/* Reports the character at 'p' as V8 does: with the whole text when it is
+   short, otherwise with ten bytes on both sides. */
+static int json_unexpected_token(JSParseState *s, const uint8_t *p)
+{
+    const uint8_t *start = s->buf_start, *end = s->buf_end;
+    const uint8_t *next = p, *from = start, *to = end;
+    const int context = 10;
+
+    utf8_decode(p, &next);
+    if (end - start > 2 * context) {
+        if (p - start > context)
+            from = p - context;
+        if (end - p > context)
+            to = p + context;
+        /* no cut inside a character */
+        while (from > start && (*from & 0xc0) == 0x80)
+            from--;
+        while (to < end && (*to & 0xc0) == 0x80)
+            to++;
+    }
+    return js_parse_error(s, "Unexpected token '%.*s', %s\"%.*s\"%s is not valid JSON",
+                          (int)(next - p), p, from > start ? "..." : "",
+                          (int)(to - from), from, to < end ? "..." : "");
+}
 
 static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
 {
@@ -29978,6 +30026,9 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
             if (s->token.val == '=') {
                 if (next_token(s))
                     goto var_error;
+                /* the initializer is a stop of the debugger, also when its
+                   value is a constant */
+                emit_source_loc(s);
                 if (tok == TOK_VAR) {
                     /* Must make a reference for proper `with` semantics */
                     int opcode, scope, label;
@@ -30558,6 +30609,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             js_parse_error(s, "return in a static initializer block");
             goto fail;
         }
+        emit_source_loc(s);
         if (next_token(s))
             goto fail;
         if (s->token.val != ';' && s->token.val != '}' && !s->got_lf) {
@@ -34410,6 +34462,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     js_free(ctx, fd->label_slots);
     js_free(ctx, fd->source_loc_slots);
     js_free(ctx, fd->stmt_slots);
+    js_free(ctx, fd->scope_marks);
 
     for(i = 0; i < fd->cpool_count; i++) {
         JS_FreeValue(ctx, fd->cpool[i]);
@@ -36491,6 +36544,53 @@ static int eval_scope_operand(JSContext *ctx, int first)
     return first + 1;
 }
 
+/* The compiler keeps the positions of the statements of the program always, and
+   those of the library ("node:" names) when a debugger or a profile asks. */
+static bool js_records_statements(JSFunctionDef *s)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+    JSContext *ctx = s->ctx;
+
+    if (ctx->rt->dbg.record_locations)
+        return true;
+    return strncmp(JS_AtomGetStr(ctx, buf, sizeof(buf), s->filename), "node:", 5) != 0;
+}
+
+/* Notes the scope of the OP_source_loc that is about to be written at 'out',
+   for the evaluation of expressions in a paused frame. The scopes are read from
+   the source code up to 'pos', the dead code included. */
+static void js_scope_note(JSFunctionDef *s, const uint8_t *bc_buf, int pos,
+                          uint32_t out)
+{
+    JSContext *ctx = s->ctx;
+    JSScopeMark *m;
+    int scope;
+
+    if (!js_records_statements(s))
+        return;
+    while (s->scope_scan_pos < pos) {
+        int op = bc_buf[s->scope_scan_pos];
+        if (op == OP_enter_scope) {
+            s->scope_scan = get_u16(bc_buf + s->scope_scan_pos + 1);
+        } else if (op == OP_leave_scope) {
+            scope = get_u16(bc_buf + s->scope_scan_pos + 1);
+            s->scope_scan = s->scopes[scope].parent;
+        }
+        s->scope_scan_pos += opcode_info[op].size;
+    }
+    if (s->scope_mark_count >= s->scope_mark_size) {
+        int size = max_int(16, s->scope_mark_size * 2);
+        m = js_realloc_rt(ctx->rt, s->scope_marks, sizeof(*m) * size);
+        if (!m)
+            return; /* the debugger falls back to the last variable */
+        s->scope_marks = m;
+        s->scope_mark_size = size;
+    }
+    m = &s->scope_marks[s->scope_mark_count++];
+    m->pos = out;
+    m->first_var = s->scope_scan >= 0 ? s->scopes[s->scope_scan].first : -1;
+}
+
 static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
 {
     int pos, pos_next, bc_len, op, len, i, idx, line_num, col_num;
@@ -36554,6 +36654,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
             line_num = get_u32(bc_buf + pos + 1);
             col_num = get_u32(bc_buf + pos + 5);
             s->source_loc_size++;
+            js_scope_note(s, bc_buf, pos, bc_out.size);
             goto no_change;
 
         case OP_eval: /* convert scope index to adjusted variable index */
@@ -36649,6 +36750,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                     line_num = cc.line_num;
                     col_num = cc.col_num;
                     s->source_loc_size++;
+                    js_scope_note(s, bc_buf, pos_next, bc_out.size);
                     dbuf_putc(&bc_out, OP_source_loc);
                     dbuf_put_u32(&bc_out, line_num);
                     dbuf_put_u32(&bc_out, col_num);
@@ -36690,6 +36792,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                     line_num = line;
                     col_num = col;
                     s->source_loc_size++;
+                    js_scope_note(s, bc_buf, pos_next, bc_out.size);
                     dbuf_putc(&bc_out, OP_source_loc);
                     dbuf_put_u32(&bc_out, line_num);
                     dbuf_put_u32(&bc_out, col_num);
@@ -36861,6 +36964,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                         line_num = line1;
                         col_num = col1;
                         s->source_loc_size++;
+                        js_scope_note(s, bc_buf, pos_next, bc_out.size);
                         dbuf_putc(&bc_out, OP_source_loc);
                         dbuf_put_u32(&bc_out, line_num);
                         dbuf_put_u32(&bc_out, col_num);
@@ -36920,7 +37024,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
 /* Records the position of a statement for the debugger. A position at the
    pc of the previous one replaces it and keeps its flags. */
 static void js_stmt_note(JSFunctionDef *s, uint32_t pc, int line, int col,
-                         uint8_t flags)
+                         uint8_t flags, int first_var)
 {
     JSStmtLoc *e;
 
@@ -36929,10 +37033,13 @@ static void js_stmt_note(JSFunctionDef *s, uint32_t pc, int line, int col,
     if (s->stmt_count > 0) {
         e = &s->stmt_slots[s->stmt_count - 1];
         if (e->pc == pc) {
-            if (col > 0) {
+            /* the start of a statement stays when an expression of the same
+               line begins with the same instruction */
+            if (col > 0 && (e->col == 0 || e->line != line || col < e->col)) {
                 e->line = line;
                 e->col = col;
             }
+            e->first_var = first_var;
             e->flags |= flags;
             return;
         }
@@ -36944,6 +37051,24 @@ static void js_stmt_note(JSFunctionDef *s, uint32_t pc, int line, int col,
     e->line = line;
     e->col = col;
     e->flags = flags;
+    e->first_var = first_var;
+}
+
+/* The innermost variable that is in scope at the OP_source_loc at 'pos'. */
+static int js_scope_at(const JSFunctionDef *s, uint32_t pos)
+{
+    int lo = 0, hi = s->scope_mark_count - 1;
+
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (s->scope_marks[mid].pos == pos)
+            return s->scope_marks[mid].first_var;
+        if (s->scope_marks[mid].pos < pos)
+            lo = mid + 1;
+        else
+            hi = mid - 1;
+    }
+    return -1;
 }
 
 /* the pc2line table gives a line number for each PC value */
@@ -37203,7 +37328,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
         s->line_number_last = s->line_num;
         s->col_number_last = s->col_num;
         s->line_number_last_pc = 0;
-        if (ctx->rt->dbg.record_locations) {
+        if (js_records_statements(s)) {
             /* best effort: without the table the debugger uses pc2line */
             s->stmt_slots = js_mallocz(ctx, sizeof(*s->stmt_slots) * s->source_loc_size);
             s->stmt_count = 0;
@@ -37288,12 +37413,13 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                 /* the marker of the statement 'debugger'; the position of
                    the statement follows it */
                 js_stmt_note(s, bc_out.size, get_u32(bc_buf + pos + 1), 0,
-                             JS_DEBUG_POINT_DEBUGGER);
+                             JS_DEBUG_POINT_DEBUGGER, js_scope_at(s, pos));
                 break;
             }
             line_num = get_u32(bc_buf + pos + 1);
             col_num = get_u32(bc_buf + pos + 5);
-            js_stmt_note(s, bc_out.size, line_num, col_num, 0);
+            js_stmt_note(s, bc_out.size, line_num, col_num, 0,
+                         js_scope_at(s, pos));
             break;
 
         case OP_label:
@@ -38556,6 +38682,9 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     }
     fd->stmt_slots = NULL;
     fd->stmt_count = 0;
+    js_free(ctx, fd->scope_marks);
+    fd->scope_marks = NULL;
+    fd->scope_mark_count = 0;
 
     b->pc2line_buf = js_realloc(ctx, fd->pc2line.buf, fd->pc2line.size);
     if (!b->pc2line_buf)
@@ -39940,6 +40069,8 @@ static void js_debug_add_point(JSDebugPoint *pts, int *pn, uint32_t pc,
         return;
     if (col < 1)
         col = 1;
+    if (flags != JS_DEBUG_POINT_ENTRY)
+        flags |= JS_DEBUG_POINT_STATEMENT;
     if (n > 0 && pts[n - 1].pc == pc) {
         if (flags != JS_DEBUG_POINT_ENTRY) {
             pts[n - 1].line = line;
@@ -40123,6 +40254,38 @@ static void js_debug_free_function(JSRuntime *rt, JSFunctionBytecode *b)
     b->debug = NULL;
 }
 
+/* Keeps a function alive until the coverage stops: the counts of a script that
+   ran once must be there when the report is taken. */
+static void js_coverage_keep(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    if (rt->dbg.kept_count >= rt->dbg.kept_size) {
+        int size = max_int(64, rt->dbg.kept_size * 2);
+        JSFunctionBytecode **kept;
+
+        kept = js_realloc_rt(rt, rt->dbg.kept, sizeof(*kept) * size);
+        if (!kept)
+            return;
+        rt->dbg.kept = kept;
+        rt->dbg.kept_size = size;
+    }
+    js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+    rt->dbg.kept[rt->dbg.kept_count++] = b;
+}
+
+/* Lets the functions go that js_coverage_keep() holds. */
+static void js_coverage_release(JSRuntime *rt)
+{
+    JSFunctionBytecode **kept = rt->dbg.kept;
+    int i, count = rt->dbg.kept_count;
+
+    rt->dbg.kept = NULL;
+    rt->dbg.kept_count = 0;
+    rt->dbg.kept_size = 0;
+    for (i = 0; i < count; i++)
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, kept[i]));
+    js_free_rt(rt, kept);
+}
+
 static void js_debug_new_function(JSContext *ctx, JSFunctionBytecode *b)
 {
     JSRuntime *rt = ctx->rt;
@@ -40131,6 +40294,8 @@ static void js_debug_new_function(JSContext *ctx, JSFunctionBytecode *b)
         return;
     if (js_debug_table(ctx, b))
         js_debug_sync_function(rt, b);
+    if (rt->dbg.coverage)
+        js_coverage_keep(rt, b);
 }
 
 /* Builds the tables where they are needed and puts the traps in all the
@@ -40390,7 +40555,7 @@ JSValue JS_DebugFrameScope(JSContext *ctx, int index, int kind)
     if (!sf)
         return JS_UNDEFINED;
     b = js_debug_frame_bytecode(sf);
-    obj = JS_NewObject(ctx);
+    obj = JS_NewObjectProto(ctx, JS_NULL);
     if (JS_IsException(obj))
         return obj;
     if (kind == 0) {
@@ -40517,7 +40682,12 @@ JSValue JS_DebugEvalInFrame(JSContext *ctx, int index, const char *input,
     if (!sf)
         return JS_ThrowRangeError(ctx, "no such call frame");
     b = js_debug_frame_bytecode(sf);
-    if (b->vardefs) {
+    if (b->stmt_locs && sf->cur_pc) {
+        /* the scope of the statement that the frame executes */
+        uint32_t pc = sf->cur_pc - b->byte_code_buf - 1;
+        for (i = 0; i < b->stmt_loc_count && b->stmt_locs[i].pc <= pc; i++)
+            scope_idx = b->stmt_locs[i].first_var;
+    } else if (b->vardefs) {
         /* the innermost lexical variable, which starts the chain of the
            variables that are in scope */
         for (i = b->var_count - 1; i >= 0; i--) {
@@ -40770,6 +40940,7 @@ void JS_CoverageStop(JSRuntime *rt)
     rt->dbg.coverage = false;
     rt->dbg.coverage_detailed = false;
     js_debug_sync_all(rt);
+    js_coverage_release(rt);
 }
 
 JSValue JS_CoverageTake(JSContext *ctx, bool reset)
@@ -54677,8 +54848,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
         if (s->token.val == TOK_EOF) {
             js_parse_error(s, "Unexpected end of JSON input");
         } else {
-            js_parse_error(s, "unexpected token: '%.*s'",
-                           (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
+            json_unexpected_token(s, s->token.ptr);
         }
         goto fail;
     }
