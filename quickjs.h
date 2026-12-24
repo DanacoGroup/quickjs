@@ -1072,6 +1072,11 @@ JS_EXTERN JSValue JS_EvalThis2(JSContext *ctx, JSValueConst this_obj,
                               const char *input, size_t input_len,
                               JSEvalOptions *options);
 JS_EXTERN JSValue JS_GetGlobalObject(JSContext *ctx);
+/* Puts 'sandbox' in front of the global object of the context: a global name is
+   looked up in the sandbox and then among the built-ins, and what a script
+   defines, assigns or deletes changes the sandbox. The global object stays an
+   object of its own. Return -1 if exception, 0 otherwise. */
+JS_EXTERN int JS_SetGlobalSandbox(JSContext *ctx, JSValueConst sandbox);
 JS_EXTERN int JS_IsInstanceOf(JSContext *ctx, JSValueConst val, JSValueConst obj);
 JS_EXTERN int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                                 JSAtom prop, JSValueConst val,
@@ -1183,7 +1188,170 @@ JS_EXTERN JSValue JS_NewSettledPromise(JSContext *ctx, bool is_reject, JSValueCo
 // a symbol that is visible to JavaScript code
 JS_EXTERN JSValue JS_NewSymbol(JSContext *ctx, const char *description, bool is_global);
 // a symbol that is only visible to C code
+/* A private symbol names a property of the object itself: obj[symbol] neither
+   looks at the prototypes nor calls a proxy trap, and no list of keys contains
+   it. */
 JS_EXTERN JSValue JS_NewPrivateSymbol(JSContext *ctx, const char *description);
+/* The property under a private symbol, JS_UNDEFINED if there is none. */
+JS_EXTERN JSValue JS_GetPrivateProperty(JSContext *ctx, JSValueConst obj,
+                                        JSValueConst symbol);
+/* 'val' is freed. Return -1 if exception, 0 otherwise. */
+JS_EXTERN int JS_SetPrivateProperty(JSContext *ctx, JSValueConst obj,
+                                    JSValueConst symbol, JSValue val);
+typedef struct JSModuleDef JSModuleDef;
+/* Resolves and links a compiled module without evaluating it. Return -1 if
+   exception, 0 otherwise. */
+JS_EXTERN int JS_LinkModule(JSContext *ctx, JSModuleDef *m);
+/* A waiter of Atomics.waitAsync(). The caller owns it and releases it with
+   JS_AtomicsCancelWaiter(). */
+typedef struct JSAtomicsWaiter JSAtomicsWaiter;
+#define JS_ATOMICS_WAITING   0
+#define JS_ATOMICS_NOT_EQUAL 1
+#define JS_ATOMICS_TIMED_OUT 2
+/* The synchronous part of Atomics.waitAsync(): returns one of the values
+   above, or -1 if exception. With JS_ATOMICS_WAITING '*pwaiter' is a new waiter
+   and '*ptimeout' its timeout in milliseconds (infinite when it does not
+   expire). 'wake' runs at most once, on the thread that calls
+   Atomics.notify(), and must not call into the engine. */
+JS_EXTERN int JS_AtomicsWaitAsync(JSContext *ctx, JSValueConst typed_array,
+                                  JSValueConst index, JSValueConst value,
+                                  JSValueConst timeout,
+                                  void (*wake)(void *opaque), void *opaque,
+                                  JSAtomicsWaiter **pwaiter, double *ptimeout);
+/* Releases a waiter. Return true when it was still waiting; 'wake' does not run
+   after the call. */
+JS_EXTERN bool JS_AtomicsCancelWaiter(JSAtomicsWaiter *waiter);
+/* run the pending jobs of one context, -1 when a job failed */
+JS_EXTERN int JS_ExecuteContextJobs(JSContext *ctx);
+/* Evaluates a module; the result is the promise of its evaluation. */
+JS_EXTERN JSValue JS_EvalModule(JSContext *ctx, JSModuleDef *m);
+
+/* Accept the syntax %Name(...) of V8 in code that is compiled later. */
+JS_EXTERN void JS_SetNativesSyntax(JSRuntime *rt, bool enabled);
+
+/* ---- debugger, coverage and sampling -------------------------------------
+   The debugger puts a trap (the opcode OP_invalid) in place of the first byte
+   of an instruction that starts a statement. A runtime that has no hook, no
+   breakpoint and no coverage holds no trap and runs at the normal speed. The
+   functions below run on the thread of the runtime. */
+
+/* the reasons the hook of the debugger runs */
+#define JS_DEBUG_EVENT_BREAKPOINT 0 /* a breakpoint was reached */
+#define JS_DEBUG_EVENT_STEP       1 /* a step ended */
+#define JS_DEBUG_EVENT_PAUSE      2 /* a requested pause */
+#define JS_DEBUG_EVENT_DEBUGGER   3 /* the statement 'debugger' */
+#define JS_DEBUG_EVENT_EXCEPTION  4 /* an exception is thrown */
+
+/* the modes of execution of JS_DebugSetMode */
+#define JS_DEBUG_MODE_RUN       0 /* run to the next breakpoint */
+#define JS_DEBUG_MODE_STEP_INTO 1 /* stop at the next statement */
+#define JS_DEBUG_MODE_STEP_OVER 2 /* stop at the next statement of this or an outer frame */
+#define JS_DEBUG_MODE_STEP_OUT  3 /* stop after the current function returns */
+
+/* The hook runs while the program is stopped: the stack of the program is
+   intact, and the hook may call JS_DebugFrame* and JS_DebugEvalInFrame. The
+   program continues when the hook returns, in the mode that the hook set with
+   JS_DebugSetMode (the default is JS_DEBUG_MODE_RUN). 'exception' is the thrown
+   value for JS_DEBUG_EVENT_EXCEPTION and JS_UNDEFINED otherwise. */
+typedef void JSDebugHook(JSContext *ctx, int event, JSValueConst exception,
+                         void *opaque);
+/* Called after a script, a module or an eval was compiled. */
+typedef void JSDebugScriptHook(JSContext *ctx, const char *filename,
+                               const char *source, size_t source_len,
+                               int first_line, void *opaque);
+/* Installs or removes (hook == NULL) the hook. Removing it takes the traps out. */
+JS_EXTERN int JS_SetDebugHook(JSRuntime *rt, JSDebugHook *hook, void *opaque);
+JS_EXTERN void JS_SetDebugScriptHook(JSRuntime *rt, JSDebugScriptHook *hook,
+                                     void *opaque);
+/* The compiler keeps the table of positions of statements in the functions
+   that it compiles after the call. Without the table the debugger falls back
+   on the positions of calls and property accesses. */
+JS_EXTERN void JS_DebugRecordLocations(JSRuntime *rt, bool enabled);
+/* Sets the mode of execution after the hook and (re)places the traps.
+   'pause_on_exception' is 0 (never), 1 (a frame without a handler of an
+   outermost bytecode call) or 2 (every throw). Returns 0. */
+JS_EXTERN int JS_DebugSetMode(JSRuntime *rt, int mode, int pause_on_exception);
+/* Stops at the next statement; for a poll of the interrupt handler. */
+JS_EXTERN void JS_DebugRequestPause(JSRuntime *rt);
+/* Sets (set = true) or removes a breakpoint on the first position of the
+   line (or at the column when 'column' > 0) in each function of the script
+   'filename'. Lines and columns are 1-based. Returns the number of positions
+   changed and gives the first one in *out_line and *out_column (when not NULL). */
+JS_EXTERN int JS_DebugSetBreakpoint(JSContext *ctx, const char *filename,
+                                    int line, int column, bool set,
+                                    int *out_line, int *out_column);
+/* Sets or clears a breakpoint at the entry of a function. Returns the object
+   {url, line, column} of the function, or undefined when 'func' is not a
+   function of bytecode. */
+JS_EXTERN JSValue JS_DebugFunctionBreakpoint(JSContext *ctx, JSValueConst func, bool set);
+/* The array of [line, column] pairs of the positions that can hold a
+   breakpoint in the lines [first_line, last_line] of the script; last_line < 0
+   means to the end. */
+JS_EXTERN JSValue JS_DebugBreakableLocations(JSContext *ctx, const char *filename,
+                                             int first_line, int last_line);
+/* The array of objects {name, source, firstLine, module} that describes the
+   scripts that the runtime knows, one for each file name. */
+JS_EXTERN JSValue JS_DebugListScripts(JSContext *ctx);
+/* The number of frames of bytecode functions. */
+JS_EXTERN int JS_DebugFrameCount(JSContext *ctx);
+/* The object {functionName, url, line, column, function, this, isModule} of the
+   frame 'index' (0 is the innermost one). */
+JS_EXTERN JSValue JS_DebugFrameInfo(JSContext *ctx, int index);
+/* The object that maps the names of variables to their values: kind 0 holds
+   the arguments and local variables of the frame, kind 1 the variables of the
+   closure. Variables that are not initialised are left out. */
+JS_EXTERN JSValue JS_DebugFrameScope(JSContext *ctx, int index, int kind);
+/* Evaluates the text in the frame 'index' as a direct eval would. The result
+   is the value or the exception, as for JS_Eval. */
+JS_EXTERN JSValue JS_DebugEvalInFrame(JSContext *ctx, int index,
+                                      const char *input, size_t input_len,
+                                      const char *filename);
+/* Writes a variable of a frame; kind as in JS_DebugFrameScope. Returns 0, or
+   -1 with an exception when the variable does not exist or is constant. */
+JS_EXTERN int JS_DebugSetVariable(JSContext *ctx, int index, int kind,
+                                  const char *name, JSValueConst value);
+
+/* Coverage: counts how often each position of a function ran. */
+JS_EXTERN int JS_CoverageStart(JSRuntime *rt, bool detailed);
+JS_EXTERN void JS_CoverageStop(JSRuntime *rt);
+/* The array of objects {name, url, line, column, sourceLength, count,
+   blocks: [[line, column, count], ...]} for each function that ran; 'blocks'
+   lists every counted position in order when the coverage is detailed;
+   'reset' sets the counters to zero afterwards. */
+JS_EXTERN JSValue JS_CoverageTake(JSContext *ctx, bool reset);
+
+/* Memory: a snapshot of the heap in the format .heapsnapshot of V8, as a
+   string; the collector does not run while it is built. */
+JS_EXTERN JSValue JS_TakeHeapSnapshot(JSContext *ctx);
+/* Sets the number of steps between two polls of the interrupt handler (the
+   default is 10000); 0 restores the default. A profiler of the processor asks
+   for a finer poll so that its samples follow the clock more closely. */
+JS_EXTERN void JS_SetPollSteps(JSRuntime *rt, int steps);
+/* The bytes that the runtime holds now (cheap, unlike JS_ComputeMemoryUsage). */
+JS_EXTERN size_t JS_GetAllocatedBytes(JSRuntime *rt);
+/* Runs at the end of each collection, on the thread of the runtime. It must
+   not call into the engine. */
+typedef void JSGCHook(JSRuntime *rt, size_t bytes_before, size_t bytes_after,
+                      uint64_t duration_ns, void *opaque);
+JS_EXTERN void JS_SetGCHook(JSRuntime *rt, JSGCHook *hook, void *opaque);
+
+/* Sampling: the array of {functionName, url, line, column} of the frames,
+   innermost first, with the cost of one allocation for each frame. */
+JS_EXTERN JSValue JS_SampleStack(JSContext *ctx, int max_frames);
+
+/* Check of side effects (Runtime.evaluate with throwOnSideEffect). While it is
+   on, a write to an object that existed before the call, to a global lexical
+   variable, or a call of a function of the host throws an EvalError "Possible
+   side-effect in debug-evaluate". Objects that the program creates after the
+   call may be written. With 'timeout_ms' > 0 the program is interrupted after
+   that time (the error is uncatchable); a call that turns the check off with
+   'timeout_ms' >= 0 clears the limit. Writes to variables of closures are not
+   checked. Returns -1 when the table could not be allocated. */
+JS_EXTERN int JS_SetSideEffectCheck(JSRuntime *rt, bool enabled, int64_t timeout_ms);
+/* A time limit alone: 0 clears it. */
+JS_EXTERN void JS_SetEvalDeadline(JSRuntime *rt, int64_t timeout_ms);
+/* The array of the names of the global let, const and class declarations. */
+JS_EXTERN JSValue JS_GlobalLexicalNames(JSContext *ctx);
 
 typedef enum JSPromiseHookType {
     JS_PROMISE_HOOK_INIT,     // emitted when a new promise is created
@@ -1199,6 +1367,17 @@ typedef enum JSPromiseHookType {
 typedef void JSPromiseHook(JSContext *ctx, JSPromiseHookType type,
                            JSValueConst promise, JSValueConst parent_promise,
                            void *opaque);
+/* The continuation preserved embedder data: the promise reactions that run
+   later see the value that was set when they were made. */
+JS_EXTERN void JS_SetContinuationData(JSRuntime *rt, JSValueConst data);
+/* The live objects that have the prototype in their prototype chain, except
+   the prototype itself, as an array. */
+JS_EXTERN JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto);
+/* The entries that a Map or Set iterator has left, as a flat array, without
+   advancing it; undefined for any other value. */
+JS_EXTERN JSValue JS_PreviewMapIterator(JSContext *ctx, JSValueConst iterator,
+                                        int *is_key_value);
+JS_EXTERN JSValue JS_GetContinuationData(JSRuntime *rt);
 JS_EXTERN void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook,
                                  void *opaque);
 
@@ -1216,7 +1395,6 @@ JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
 /* set the [IsHTMLDDA] internal slot */
 JS_EXTERN void JS_SetIsHTMLDDA(JSContext *ctx, JSValueConst obj);
 
-typedef struct JSModuleDef JSModuleDef;
 
 /* return the module specifier (allocated with js_malloc()) or NULL if
    exception */
@@ -1259,6 +1437,10 @@ typedef JSModuleDef *JSModuleLoaderFunc(JSContext *ctx,
 typedef void JSDynamicImportFunc(JSContext *ctx, const char *basename,
                                  const char *filename, JSValue token,
                                  JSValueConst attributes, void *opaque);
+
+/* The attribute that marks the request of 'import source x from'; its value is
+   the phase "source". The name cannot occur in a script by accident. */
+#define JS_IMPORT_PHASE_ATTRIBUTE "\x01phase"
 
 /* module loader with import attributes support */
 typedef JSModuleDef *JSModuleLoaderFunc2(JSContext *ctx,
