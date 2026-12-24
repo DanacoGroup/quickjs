@@ -440,6 +440,7 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
 #define JS_PROP_NO_EXOTIC        (1 << 17) /* internal use */
 #define JS_PROP_DEFINE_PROPERTY  (1 << 18) /* internal use */
 #define JS_PROP_REFLECT_DEFINE_PROPERTY (1 << 19) /* internal use */
+#define JS_PROP_GLOBAL_VAR       (1 << 20) /* internal use */
 
 #ifndef JS_DEFAULT_STACK_SIZE
 #define JS_DEFAULT_STACK_SIZE (1024 * 1024)
@@ -1223,11 +1224,32 @@ JS_EXTERN int JS_AtomicsWaitAsync(JSContext *ctx, JSValueConst typed_array,
 JS_EXTERN bool JS_AtomicsCancelWaiter(JSAtomicsWaiter *waiter);
 /* run the pending jobs of one context, -1 when a job failed */
 JS_EXTERN int JS_ExecuteContextJobs(JSContext *ctx);
+/* the jobs queued by the context are left out of JS_ExecutePendingJob() and
+   JS_IsJobPending(); only JS_ExecuteContextJobs() runs them */
+JS_EXTERN void JS_SetContextOwnJobQueue(JSContext *ctx, bool enabled);
+/* with `enabled` every 'throw' statement records its frames; the text of the
+   frames of the last one is JS_GetThrowTrace() (undefined when none) */
+JS_EXTERN void JS_SetTraceThrow(JSRuntime *rt, bool enabled);
+/* the name of the constructor that the prototype of a plain object had when
+   its prototype was set to null, or undefined */
+JS_EXTERN JSValue JS_GetOriginName(JSContext *ctx, JSValueConst obj);
+JS_EXTERN JSValue JS_GetThrowTrace(JSContext *ctx);
+/* 0: other value, 1: async function, 2: generator function, 3: async
+   generator function (by the class of the object) */
+JS_EXTERN int JS_GetFunctionKind(JSValueConst val);
+/* 'heap': the memory of the runtime that holds data of array buffers and is left
+   out of the memory limit; 'bytes': the byte lengths of all array buffers */
+JS_EXTERN void JS_GetArrayBufferUsage(JSRuntime *rt, size_t *heap, size_t *bytes);
 /* Evaluates a module; the result is the promise of its evaluation. */
 JS_EXTERN JSValue JS_EvalModule(JSContext *ctx, JSModuleDef *m);
 
 /* Accept the syntax %Name(...) of V8 in code that is compiled later. */
 JS_EXTERN void JS_SetNativesSyntax(JSRuntime *rt, bool enabled);
+
+/* Forbid (or allow) ArrayBuffer.prototype.transfer on an ArrayBuffer; -1 when
+   obj is not an ArrayBuffer. */
+JS_EXTERN int JS_SetArrayBufferDetachLock(JSValueConst obj, bool locked);
+JS_EXTERN int JS_SetExternalArrayBufferLength(JSContext *ctx, JSValueConst obj, size_t len);
 
 /* ---- debugger, coverage and sampling -------------------------------------
    The debugger puts a trap (the opcode OP_invalid) in place of the first byte
@@ -1319,6 +1341,9 @@ JS_EXTERN void JS_CoverageStop(JSRuntime *rt);
    lists every counted position in order when the coverage is detailed;
    'reset' sets the counters to zero afterwards. */
 JS_EXTERN JSValue JS_CoverageTake(JSContext *ctx, bool reset);
+/* Functions compiled while quiet are unknown to the debugger and the coverage;
+   returns the earlier state. */
+JS_EXTERN bool JS_DebugSetQuiet(JSRuntime *rt, bool quiet);
 
 /* Memory: a snapshot of the heap in the format .heapsnapshot of V8, as a
    string; the collector does not run while it is built. */
@@ -1334,6 +1359,12 @@ JS_EXTERN size_t JS_GetAllocatedBytes(JSRuntime *rt);
 typedef void JSGCHook(JSRuntime *rt, size_t bytes_before, size_t bytes_after,
                       uint64_t duration_ns, void *opaque);
 JS_EXTERN void JS_SetGCHook(JSRuntime *rt, JSGCHook *hook, void *opaque);
+/* The clock of Date: `Date.now()` and `new Date()` without arguments ask the
+   hook, which gets the real time in milliseconds since 1970 and returns 0 to
+   let it stand, or non-zero after it stored the time to report in *ms. The
+   host uses it to give a startup snapshot the time of its build. */
+typedef int JSClockHook(JSRuntime *rt, int64_t real_ms, int64_t *ms, void *opaque);
+JS_EXTERN void JS_SetClockHook(JSRuntime *rt, JSClockHook *hook, void *opaque);
 
 /* Sampling: the array of {functionName, url, line, column} of the frames,
    innermost first, with the cost of one allocation for each frame. */
@@ -1464,6 +1495,13 @@ JS_EXTERN void JS_SetModuleLoaderFunc2(JSRuntime *rt,
                                        JSModuleCheckSupportedImportAttributes *module_check_attrs,
                                        void *opaque);
 
+/* called while import() runs in the code with the name 'base'; the owned value
+   that it returns is JS_GetDynamicImportReferrer() while the JSDynamicImportFunc
+   of that import() runs */
+typedef JSValue JSDynamicImportReferrerFunc(JSContext *ctx, const char *base);
+JS_EXTERN void JS_SetDynamicImportReferrerFunc(JSRuntime *rt,
+                                               JSDynamicImportReferrerFunc *func);
+JS_EXTERN JSValue JS_GetDynamicImportReferrer(JSContext *ctx);
 JS_EXTERN void JS_SetDynamicImportFunc(JSRuntime *rt, JSDynamicImportFunc *func,
                                        void *opaque);
 
@@ -1494,6 +1532,10 @@ JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
 JS_EXTERN int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
+/* WeakRef keeps its target alive until the queue of jobs is empty.
+   JS_ExecutePendingJob() calls this function when it finds no job; an
+   embedder with its own queue calls it itself. */
+JS_EXTERN void JS_ClearKeptObjects(JSRuntime *rt);
 
 /* Structure to retrieve (de)serialized SharedArrayBuffer objects. */
 typedef struct JSSABTab {

@@ -739,7 +739,9 @@ static int re_parse_expect(REParseState *s, const uint8_t **pp, int c)
     const uint8_t *p;
     p = *pp;
     if (*p != c)
-        return re_parse_error(s, "expecting '%c'", c);
+        return re_parse_error(s, c == ')' ? "Unterminated group" :
+                                  c == ']' ? "Unterminated character class" :
+                                  "Unexpected character");
     p++;
     *pp = p;
     return 0;
@@ -1076,7 +1078,7 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     case '\\':
         p++;
         if (p >= s->buf_end)
-            goto unexpected_end;
+            return re_parse_error(s, "\\ at end of pattern");
         c = *p++;
         switch(c) {
         case 'd':
@@ -1183,7 +1185,7 @@ static int get_class_atom(REParseState *s, REStringList *cr,
             } else {
                 if (s->is_unicode) {
                 invalid_escape:
-                    return re_parse_error(s, "invalid escape sequence in regular expression");
+                    return re_parse_error(s, "Invalid escape");
                 } else {
                     /* just ignore the '\' */
                     goto normal_char;
@@ -1194,8 +1196,7 @@ static int get_class_atom(REParseState *s, REStringList *cr,
         break;
     case '\0':
         if (p >= s->buf_end) {
-        unexpected_end:
-            return re_parse_error(s, "unexpected end");
+            return re_parse_error(s, "Unterminated character class");
         }
         /* fall thru */
         goto normal_char;
@@ -1948,7 +1949,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
     case '*':
     case '+':
     case '?':
-        return re_parse_error(s, "nothing to repeat");
+        return re_parse_error(s, "Nothing to repeat");
     case '(':
         if (p[1] == '?') {
             if (p[2] == ':') {
@@ -2303,7 +2304,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 greedy = false;
             }
             if (last_atom_start < 0) {
-                return re_parse_error(s, "nothing to repeat");
+                return re_parse_error(s, "Nothing to repeat");
             }
             {
                 bool need_capture_init, add_zero_advance_check;
